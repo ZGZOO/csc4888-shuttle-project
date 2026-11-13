@@ -18,6 +18,8 @@ from constants import (
     TENNIS_DATASET_CLIP_LEVEL_SPLIT_CSV,
 )
 
+CHUNK_SIZE = 64
+
 
 class BaseDataset():
     def __init__(self, root_dir, mode, target_img_height=HEIGHT, target_img_width=WIDTH, sequence_dim=(3,3), mag=MAG, sigma=SIGMA, shuffle=True):
@@ -207,18 +209,39 @@ class BadmintonDataset(BaseDataset):
                                                 int(y_coords[i + j] / ratio), self.sigma, self.mag)
                         heatmap_sequence.append(heatmap)
                     y_data_list.append(heatmap_sequence)
+                    if len(x_data_list) >= CHUNK_SIZE:
+                        x_data = np.asarray(x_data_list, dtype=np.float32)
+                        y_data = np.asarray(y_data_list, dtype=np.float32)
+
+                        np.save(
+                            os.path.join(save_dir, f"x_data_{file_count}.npy"),
+                            x_data,
+                        )
+                        np.save(
+                            os.path.join(save_dir, f"y_data_{file_count}.npy"),
+                            y_data,
+                        )
+
+                        file_count += 1
+                        x_data_list.clear()
+                        y_data_list.clear()
 
                 # Convert collected data to NumPy arrays.
-                x_data = np.asarray(x_data_list, dtype='float32') / 255.0
-                y_data = np.asarray(y_data_list)
+                if x_data_list:
+                    x_data = np.asarray(x_data_list, dtype=np.float32)
+                    y_data = np.asarray(y_data_list, dtype=np.float32)
 
-                print(x_data.shape)
-                print(y_data.shape)
+                    np.save(
+                        os.path.join(save_dir, f"x_data_{file_count}.npy"),
+                        x_data,
+                    )
+                    np.save(
+                        os.path.join(save_dir, f"y_data_{file_count}.npy"),
+                        y_data,
+                    )
 
-                # Save the processed data.
-                np.save(os.path.join(save_dir, f'x_data_{file_count}.npy'), x_data)
-                np.save(os.path.join(save_dir, f'y_data_{file_count}.npy'), y_data)
-                file_count += 1
+                    file_count += 1
+
 
             # Delete the frames directory after processing the match.
             shutil.rmtree(frames_dir)
