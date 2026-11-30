@@ -18,7 +18,7 @@ from constants import (
     TENNIS_DATASET_CLIP_LEVEL_SPLIT_CSV,
 )
 
-CHUNK_SIZE = 64
+CHUNK_SIZE = 32
 
 
 class BaseDataset():
@@ -128,97 +128,224 @@ class BadmintonDataset(BaseDataset):
 
     def _process_helper(self, subfolder, match_list, save_dir, file_count):
         """
-        Helper function to process a list of matches within a specified subfolder.
-        
-        Args:
-            subfolder (str): The subfolder within the dataset (e.g., "Professional").
-            match_list (list): List of match folder names.
-            save_dir (str): Directory name ("train" or "test") to save processed data.
-            file_count (int): Starting count for naming output files.
-        
-        Returns:
-            int: Updated file_count after processing.
+        Process matches in chunks and checkpoint after every completed rally.
+
+        If a job stops during a rally, the next run deletes that rally's partial
+        chunk files and starts that rally again. Previously completed rallies are
+        not processed again.
         """
         os.makedirs(save_dir, exist_ok=True)
 
+        checkpoint_path = os.path.join(
+            save_dir,
+            f".preprocess_checkpoint_{subfolder.lower()}.json",
+        )
+
+        def write_checkpoint(checkpoint):
+            temp_path = checkpoint_path + ".tmp"
+
+            with open(temp_path, "w") as checkpoint_file:
+                json.dump(checkpoint, checkpoint_file, indent=2)
+
+            # Atomic replacement: avoids a half-written checkpoint file.
+            os.replace(temp_path, checkpoint_path)
+
+        if os.path.exists(checkpoint_path):
+            with open(checkpoint_path, "r") as checkpoint_file:
+                checkpoint = json.load(checkpoint_file)
+
+            file_count = checkpoint["file_count"]
+
+            # This subfolder was fully processed in an earlier run.
+            if checkpoint.get("complete", False):
+                return file_count
+        else:
+            checkpoint = {
+                "file_count": file_count,
+                "completed_rallies": [],
+                "in_progress": None,
+                "complete": False,
+            }
+            write_checkpoint(checkpoint)
+
+        completed_rallies = set(checkpoint["completed_rallies"])
+
+        # If the previous job stopped during a rally, remove its partial chunks.
+        # Then that rally will be rebuilt cleanly below.
+        if checkpoint["in_progress"] is not None:
+            restart_file_count = checkpoint["in_progress"]["start_file_count"]
+
+            for prefix in ("x_data_", "y_data_"):
+                pattern = os.path.join(save_dir, f"{prefix}*.npy")
+
+                for data_path in glob(pattern):
+                    filename = os.path.basename(data_path)
+                    number_text = filename[len(prefix):-4]
+
+                    try:
+                        chunk_number = int(number_text)
+                    except ValueError:
+                        continue
+
+                    if chunk_number >= restart_file_count:
+                        os.remove(data_path)
+
+            file_count = restart_file_count
+            checkpoint["file_count"] = file_count
+            checkpoint["in_progress"] = None
+            write_checkpoint(checkpoint)
+
         for match in match_list:
-            match_folder = os.path.join(self.root_dir, "TrackNetV2", subfolder, match)
-            video_pattern = os.path.join(match_folder, 'video', '*.mp4')
+            match_folder = os.path.join(
+                self.root_dir,
+                "TrackNetV2",
+                subfolder,
+                match,
+            )
+            video_pattern = os.path.join(match_folder, "video", "*.mp4")
             video_list = glob(video_pattern)
 
-            # Create output directory for extracted frames.
-            frames_dir = os.path.join(match_folder, 'frame')
+            frames_dir = os.path.join(match_folder, "frame")
             os.makedirs(frames_dir, exist_ok=True)
 
-            # Extract frames from each video.
+            # Extract each video into temporary PNG frames.
             for video_path in video_list:
-                rally_name = os.path.basename(video_path).replace('.mp4', '')
+                rally_name = os.path.basename(video_path).replace(".mp4", "")
                 output_path = os.path.join(frames_dir, rally_name)
                 os.makedirs(output_path, exist_ok=True)
 
                 cap = cv2.VideoCapture(video_path)
                 success, count = True, 0
+
                 while success:
                     success, frame = cap.read()
+
                     if success:
-                        cv2.imwrite(os.path.join(output_path, f'{count}.png'), frame)
+                        cv2.imwrite(
+                            os.path.join(output_path, f"{count}.png"),
+                            frame,
+                        )
                         count += 1
+
                 cap.release()
 
-            # Process CSV labels and generate training/test samples.
-            rally_dirs = glob(os.path.join(match_folder, 'frame', '*'))
-            rally_names = [os.path.basename(rally_dir) for rally_dir in rally_dirs]
+            rally_dirs = glob(os.path.join(frames_dir, "*"))
+            rally_names = [
+                os.path.basename(rally_dir)
+                for rally_dir in rally_dirs
+            ]
 
             for rally in rally_names:
-                label_path = os.path.join(match_folder, 'csv', f'{rally}_ball.csv')
+                rally_key = f"{match}/{rally}"
+
+                # Do not repeat a rally that was fully saved and checkpointed.
+                if rally_key in completed_rallies:
+                    continue
+
+                # Record where this rally begins before creating any chunk files.
+                checkpoint["in_progress"] = {
+                    "match": match,
+                    "rally": rally,
+                    "start_file_count": file_count,
+                }
+                checkpoint["file_count"] = file_count
+                write_checkpoint(checkpoint)
+
+                label_path = os.path.join(
+                    match_folder,
+                    "csv",
+                    f"{rally}_ball.csv",
+                )
                 data = pd.read_csv(label_path)
-                frames_numbers = data['Frame'].values
-                visibilities = data['Visibility'].values
-                x_coords = data['X'].values
-                y_coords = data['Y'].values
+
+                frames_numbers = data["Frame"].values
+                visibilities = data["Visibility"].values
+                x_coords = data["X"].values
+                y_coords = data["Y"].values
                 num_frames = len(frames_numbers)
-                rally_path = os.path.join(match_folder, 'frame', rally)
+
+                rally_path = os.path.join(frames_dir, rally)
 
                 x_data_list = []
                 y_data_list = []
 
-                # Compute resize ratio using a sample image.
-                sample_img = img_to_array(load_img(os.path.join(rally_path, "0.png")))
+                sample_img = img_to_array(
+                    load_img(os.path.join(rally_path, "0.png"))
+                )
                 ratio = sample_img.shape[0] / self.target_img_height
 
-                # Process sequences of 3 consecutive frames.
                 for i in range(num_frames - (self.sequence_dim[0] - 1)):
-                    # Process x data (image sequences)
                     frames_sequence = []
+
                     for j in range(self.sequence_dim[0]):
                         frame_filename = f"{frames_numbers[i + j]}.png"
-                        frame_path = os.path.join(rally_path, frame_filename)
-                        img = load_img(frame_path, target_size=(self.target_img_height, self.target_img_width))
+                        frame_path = os.path.join(
+                            rally_path,
+                            frame_filename,
+                        )
+
+                        img = load_img(
+                            frame_path,
+                            target_size=(
+                                self.target_img_height,
+                                self.target_img_width,
+                            ),
+                        )
                         img_array = img_to_array(img)
                         img_array = np.moveaxis(img_array, -1, 0)
-                        frames_sequence.extend([img_array[0], img_array[1], img_array[2]])
-                    x_data_list.append(np.stack(frames_sequence, axis=0))
 
-                    # Process y data (generate heatmaps)
+                        frames_sequence.extend([
+                            img_array[0],
+                            img_array[1],
+                            img_array[2],
+                        ])
+
+                    x_data_list.append(
+                        np.stack(frames_sequence, axis=0)
+                    )
+
                     heatmap_sequence = []
+
                     for j in range(self.sequence_dim[1]):
                         if visibilities[i + j] == 0:
-                            heatmap = genHeatMap(self.target_img_width, self.target_img_height, -1, -1, self.sigma, self.mag)
+                            heatmap = genHeatMap(
+                                self.target_img_width,
+                                self.target_img_height,
+                                -1,
+                                -1,
+                                self.sigma,
+                                self.mag,
+                            )
                         else:
-                            heatmap = genHeatMap(self.target_img_width, self.target_img_height, int(x_coords[i + j] / ratio),
-                                                int(y_coords[i + j] / ratio), self.sigma, self.mag)
+                            heatmap = genHeatMap(
+                                self.target_img_width,
+                                self.target_img_height,
+                                int(x_coords[i + j] / ratio),
+                                int(y_coords[i + j] / ratio),
+                                self.sigma,
+                                self.mag,
+                            )
+
                         heatmap_sequence.append(heatmap)
+
                     y_data_list.append(heatmap_sequence)
+
                     if len(x_data_list) >= CHUNK_SIZE:
                         x_data = np.asarray(x_data_list, dtype=np.float32)
                         y_data = np.asarray(y_data_list, dtype=np.float32)
 
                         np.save(
-                            os.path.join(save_dir, f"x_data_{file_count}.npy"),
+                            os.path.join(
+                                save_dir,
+                                f"x_data_{file_count}.npy",
+                            ),
                             x_data,
                         )
                         np.save(
-                            os.path.join(save_dir, f"y_data_{file_count}.npy"),
+                            os.path.join(
+                                save_dir,
+                                f"y_data_{file_count}.npy",
+                            ),
                             y_data,
                         )
 
@@ -226,25 +353,42 @@ class BadmintonDataset(BaseDataset):
                         x_data_list.clear()
                         y_data_list.clear()
 
-                # Convert collected data to NumPy arrays.
+                # Save the rally's final partial chunk.
                 if x_data_list:
                     x_data = np.asarray(x_data_list, dtype=np.float32)
                     y_data = np.asarray(y_data_list, dtype=np.float32)
 
                     np.save(
-                        os.path.join(save_dir, f"x_data_{file_count}.npy"),
+                        os.path.join(
+                            save_dir,
+                            f"x_data_{file_count}.npy",
+                        ),
                         x_data,
                     )
                     np.save(
-                        os.path.join(save_dir, f"y_data_{file_count}.npy"),
+                        os.path.join(
+                            save_dir,
+                            f"y_data_{file_count}.npy",
+                        ),
                         y_data,
                     )
 
                     file_count += 1
 
+                # This rally is now fully saved and safe to skip on a later run.
+                completed_rallies.add(rally_key)
+                checkpoint["completed_rallies"] = sorted(completed_rallies)
+                checkpoint["file_count"] = file_count
+                checkpoint["in_progress"] = None
+                write_checkpoint(checkpoint)
 
-            # Delete the frames directory after processing the match.
+            # Frames are only temporary; processed .npy files are in save_dir.
             shutil.rmtree(frames_dir)
+
+        checkpoint["file_count"] = file_count
+        checkpoint["complete"] = True
+        checkpoint["in_progress"] = None
+        write_checkpoint(checkpoint)
 
         return file_count
 

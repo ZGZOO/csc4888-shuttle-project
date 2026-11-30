@@ -1,0 +1,40 @@
+name: monotrack-pipeline
+
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+
+dependencies:
+  # MMPose 0.26 uses the pre-1.0 OpenMMLab API used by this repository.
+  - python=3.8
+  - pip
+  - pytorch=1.10.2
+  - torchvision=0.11.3
+  - cudatoolkit=11.3
+
+  # Python-side pipeline dependencies.
+  - numpy=1.23
+  - scipy
+  - pandas
+  - matplotlib
+  - opencv
+  - ffmpeg
+  - h5py
+  - tqdm
+  - scikit-learn
+  - json-tricks
+  - xtcocotools
+
+  # Court-detector build tools.  Keep CMake below 4 because OpenCV 3.4.12
+  # declares compatibility with pre-3.5 CMake policy behavior.
+  - cmake=3.27
+  - make
+  - ninja
+  - pkg-config
+  - gcc_linux-64=11
+  - gxx_linux-64=11
+
+  # MIM selects the matching prebuilt mmcv-full wheel for this PyTorch/CUDA pair.
+  - pip:
+      - openmim==0.3.9

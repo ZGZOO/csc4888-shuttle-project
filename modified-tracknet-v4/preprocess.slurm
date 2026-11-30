@@ -6,7 +6,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=2G
-#SBATCH --time=24:00:00
+#SBATCH --time=4:00:00
 #SBATCH --output=sout/preprocess-%j.out
 #SBATCH --error=sout/preprocess-%j.err
 
