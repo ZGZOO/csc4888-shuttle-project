@@ -1,58 +1,28 @@
 cmake_minimum_required(VERSION 3.16)
 project(detect)
 
-set(CMAKE_BUILD_TYPE Release)
+set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(CMAKE_CXX_FLAGS "-Wall -Wextra")
-set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
-add_compile_options(
-    -Wall
-    -Wextra
-    -O3
-    -DNDEBUG
-)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
 
-# Fetch opencv from source
-set(FETCHCONTENT_BASE_DIR "${CMAKE_BINARY_DIR}/_deps" CACHE PATH "Directory under which to collect all populated content")
+# Homebrew on Apple Silicon installs CMake configs outside the default search path.
+if(APPLE AND EXISTS "/opt/homebrew/lib/cmake/opencv5")
+    list(APPEND CMAKE_PREFIX_PATH "/opt/homebrew")
+endif()
 
-
-list(PREPEND CMAKE_MODULE_PATH
-    "${PROJECT_SOURCE_DIR}/cmake/recipes/external/"
-    "${PROJECT_SOURCE_DIR}/cmake/recipes/internal/"
-)
-
-include(opencv)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio highgui)
 
 file(GLOB INC_FILES "*.h")
 file(GLOB SRC_FILES "*.cpp")
 add_executable(detect ${INC_FILES} ${SRC_FILES})
 
-# top level include
-target_include_directories(detect PRIVATE
-    ${opencv_SOURCE_DIR}/include
-)
-target_compile_features(detect PUBLIC cxx_std_11)
+target_include_directories(detect PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(detect PRIVATE ${OpenCV_LIBS})
 
-unset(opencv_modules)
-list(APPEND opencv_modules
-    opencv_core
-    opencv_calib3d
-    opencv_dnn
-    opencv_highgui
-    opencv_ml
-    opencv_objdetect
-    opencv_photo
-    opencv_shape
-    opencv_stitching
-    opencv_superres
-    opencv_videostab
+# README and compute_courts.sh both call ./build/bin/detect
+set_target_properties(detect PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
-foreach(opencv_module ${opencv_modules})
-    message(STATUS "Linking opencv module ${opencv_module} ...")
-    target_link_libraries(detect
-        ${opencv_module}
-    )
-    target_include_directories(detect
-        PRIVATE $<TARGET_PROPERTY:${opencv_module},INCLUDE_DIRECTORIES>
-    )
-endforeach()

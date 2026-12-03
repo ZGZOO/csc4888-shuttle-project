@@ -87,7 +87,7 @@ Mat CourtLinePixelDetector::run(const Mat& frame)
 cv::Mat CourtLinePixelDetector::getLuminanceChannel(const cv::Mat& frame)
 {
   Mat imgYCbCr;
-  cvtColor(frame, imgYCbCr, CV_RGB2YCrCb);
+  cvtColor(frame, imgYCbCr, COLOR_RGB2YCrCb);
   Mat luminanceChannel(frame.rows, frame.cols, CV_8UC1);
   const int from_to[2] = {0, 0};
   mixChannels(&frame, 1, &luminanceChannel, 1, from_to, 1);
