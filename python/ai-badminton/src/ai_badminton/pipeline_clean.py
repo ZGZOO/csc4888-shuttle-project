@@ -17,24 +17,29 @@ assert has_mmdet, 'Please install mmdet to run the demo.'
 
 from tqdm import tqdm
 import cv2
-from tensorflow.keras.models import load_model, Model
-from tensorflow.keras.layers import Input, Reshape
-import tensorflow.keras.backend as K
+import tensorflow as tf
+from tensorflow.keras.models import load_model
+from tensorflow.keras.preprocessing.image import img_to_array, array_to_img
 import pandas as pd
 
 import numpy as np
 
 from pathlib import Path
 import subprocess
+import sys
 import time
 import copy
 
-# TrackNet dependencies
-import sys
-sys.path.insert(0, "/home/work_space/ai-badminton-private/modified-tracknet")
-from tracknet_improved import custom_loss
-from utils import custom_time, get_coordinates
-from constants import NUM_CONSEC, HEIGHT, WIDTH, grayscale
+# TrackNetV4 lives in this repo. Its src directory is the import root used by eval.py.
+REPO_ROOT = Path(__file__).resolve().parents[4]
+TRACKNET_V4_SRC = REPO_ROOT / "modified-tracknet-v4" / "src"
+sys.path.insert(0, str(TRACKNET_V4_SRC))
+from util import custom_loss
+from models.TrackNetV4 import MotionPromptLayer, FusionLayerTypeA, FusionLayerTypeB
+from constants import HEIGHT, WIDTH
+
+# TrackNetV4 predicts three frames at a time.
+NUM_CONSEC = 3
 
 ####################################################################################################
 
@@ -46,7 +51,8 @@ POSE_CONFIG = f"{CODE_BASE_PATH}/mmpose/configs/2d_kpt_sview_rgb_img/topdown_hea
 DET_CHECKPOINT = f"{MODEL_PATH}/faster_rcnn_r50_fpn_1x_coco_20200130-047c8118.pth"
 POSE_CHECKPOINT = f"{MODEL_PATH}/hrnet_w48_coco_256x192-b9e0b3ab_20200708.pth"
 
-SHUTTLE_TRACKING_MODEL = f"{MODEL_PATH}/model906_30"
+# Weights file added at the TrackNetV4 project root.
+SHUTTLE_TRACKING_MODEL = REPO_ROOT / "modified-tracknet-v4" / "model_9.keras"
 HIT_DETECTION_MODEL = f"{MODEL_PATH}/hitnet_conv_model_predict_direction-12-6-0.h5"
 
 COURT_DETECTION_BIN = f"{CODE_BASE_PATH}/tennis-court-detection/build/bin/detect"
@@ -185,110 +191,189 @@ def run_court_detection_on_match(match_dir):
         except Exception:
             print(f"ERROR on computing court for {str(video_path)} in {str(match_dir)}")
 
+_tracknet_model = None
+_tracknet_model_path = None
+
+def _format_timestamp(milliseconds):
+    """Same clock string the previous TrackNet writer stored in the Time column."""
+    remain = int(milliseconds / 1000)
+    seconds = (remain % 60) + ((milliseconds / 1000) - remain)
+    remain = int(remain / 60)
+    minutes = remain % 60
+    hours = int(remain / 60)
+    second_text = str(seconds)
+    if len(str(int(seconds))) == 1:
+        second_text = "0" + second_text
+    return f"{hours:02d}:{minutes:02d}:{second_text}"
+
+class _CpuTrackNet:
+    """The saved TrackNet graph is channels-first. This Mac's TensorFlow only convolves channels-last, so each convolution, pool, and upsample is transposed for the CPU and transposed back. Batch-norm still normalizes width, which is what model_9.keras was trained with."""
+
+    def __init__(self, keras_model):
+        self._weights = {
+            layer.name: [tf.constant(value) for value in layer.get_weights()]
+            for layer in keras_model.layers
+            if layer.get_weights()
+        }
+
+    def _conv(self, x, name):
+        kernel, bias = self._weights[name]
+        return tf.nn.bias_add(tf.nn.conv2d(x, kernel, strides=1, padding="SAME"), bias)
+
+    def _normalize_width(self, x, name):
+        gamma, beta, mean, variance = [tf.reshape(value, (1, 1, -1, 1)) for value in self._weights[name]]
+        return (x - mean) / tf.sqrt(variance + 0.001) * gamma + beta
+
+    def _block(self, x, conv_name, norm_name):
+        return self._normalize_width(tf.nn.relu(self._conv(x, conv_name)), norm_name)
+
+    def _forward(self, x):
+        x = self._block(x, "conv2d", "batch_normalization")
+        skip_64 = self._block(x, "conv2d_1", "batch_normalization_1")
+        x = tf.nn.max_pool2d(skip_64, ksize=2, strides=2, padding="VALID")
+        x = self._block(x, "conv2d_2", "batch_normalization_2")
+        skip_128 = self._block(x, "conv2d_3", "batch_normalization_3")
+        x = tf.nn.max_pool2d(skip_128, ksize=2, strides=2, padding="VALID")
+        x = self._block(x, "conv2d_4", "batch_normalization_4")
+        x = self._block(x, "conv2d_5", "batch_normalization_5")
+        skip_256 = self._block(x, "conv2d_6", "batch_normalization_6")
+        x = tf.nn.max_pool2d(skip_256, ksize=2, strides=2, padding="VALID")
+        x = self._block(x, "conv2d_7", "batch_normalization_7")
+        x = self._block(x, "conv2d_8", "batch_normalization_8")
+        x = self._block(x, "conv2d_9", "batch_normalization_9")
+        x = tf.concat([self._upsample(x), skip_256], axis=-1)
+        x = self._block(x, "conv2d_10", "batch_normalization_10")
+        x = self._block(x, "conv2d_11", "batch_normalization_11")
+        x = self._block(x, "conv2d_12", "batch_normalization_12")
+        x = tf.concat([self._upsample(x), skip_128], axis=-1)
+        x = self._block(x, "conv2d_13", "batch_normalization_13")
+        x = self._block(x, "conv2d_14", "batch_normalization_14")
+        x = tf.concat([self._upsample(x), skip_64], axis=-1)
+        x = self._block(x, "conv2d_15", "batch_normalization_15")
+        x = self._block(x, "conv2d_16", "batch_normalization_16")
+        return tf.nn.sigmoid(self._conv(x, "conv2d_17"))
+
+    @staticmethod
+    def _upsample(x):
+        return tf.repeat(tf.repeat(x, 2, axis=1), 2, axis=2)
+
+    def predict(self, batch, batch_size=1, verbose=0):
+        del batch_size, verbose
+        channels_last = tf.constant(np.transpose(batch, (0, 2, 3, 1)))
+        heatmaps = self._forward(channels_last).numpy()
+        return np.transpose(heatmaps, (0, 3, 1, 2))
+
+def _load_tracknet(weights_path):
+    global _tracknet_model, _tracknet_model_path
+    weights_path = str(weights_path)
+    if _tracknet_model is not None and _tracknet_model_path == weights_path:
+        return _tracknet_model
+
+    keras_model = load_model(
+        weights_path,
+        custom_objects={
+            "custom_loss": custom_loss,
+            "MotionPromptLayer": MotionPromptLayer,
+            "FusionLayerTypeA": FusionLayerTypeA,
+            "FusionLayerTypeB": FusionLayerTypeB,
+        },
+    )
+    _tracknet_model = _CpuTrackNet(keras_model)
+    _tracknet_model_path = weights_path
+    return _tracknet_model
+
+def _heatmap_center(binary_heatmap):
+    if np.amax(binary_heatmap) <= 0:
+        return None
+    contours, _ = cv2.findContours(binary_heatmap.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    x, y, w, h = max((cv2.boundingRect(contour) for contour in contours), key=lambda box: box[2] * box[3])
+    return x + w / 2.0, y + h / 2.0
+
+def _tracknet_input(frames):
+    """Match the badminton training tensors: BGR frames, resized, left on the 0–255 scale.
+
+    BadmintonDataset writes those values straight into the .npy files, and eval.py loads them unchanged.
+    """
+    channels = []
+    for frame in frames:
+        resized = array_to_img(frame).resize((WIDTH, HEIGHT))
+        channels.extend(np.moveaxis(img_to_array(resized), -1, 0)[:3])
+    return np.asarray(channels).reshape((1, NUM_CONSEC * 3, HEIGHT, WIDTH)).astype("float32")
+
 def tracknet_inference(video_path, weights_path, output_path):
 
-    print("tracknet_inference")
-    model = load_model(str(weights_path), custom_objects={"custom_loss": custom_loss})
-    imgs_input = Input(shape=(NUM_CONSEC, HEIGHT, WIDTH, 3))
-    x = K.permute_dimensions(imgs_input, (0, 1, 4, 2, 3))
-    imgs_output = Reshape(target_shape=(NUM_CONSEC*3, HEIGHT, WIDTH))(x)
-    model = Model(imgs_input, model(imgs_output))
+    print("tracknet_v4_inference")
+    model = _load_tracknet(weights_path)
 
     print("Beginning prediction")
     start = time.time()
 
-    stream = open(output_path, "w")
-    stream.write("Frame,Visibility,X,Y,Time\n")
-
     cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Cannot open video {video_path}")
 
     def read_frame():
-        flag, image = cap.read()
-        timestamp = custom_time(cap.get(cv2.CAP_PROP_POS_MSEC))
-        return flag, image, timestamp
+        success, image = cap.read()
+        timestamp = _format_timestamp(cap.get(cv2.CAP_PROP_POS_MSEC))
+        return success, image, timestamp
 
-    success, images, frame_time = [], [], []
-    for i in range(NUM_CONSEC):
-        s, im, t = read_frame()
-        success.append(s)
-        images.append(im)
-        frame_time.append(t)
+    frames = []
+    timestamps = []
+    for _ in range(NUM_CONSEC):
+        success, image, timestamp = read_frame()
+        if not success:
+            cap.release()
+            raise RuntimeError(f"Video {video_path} has fewer than {NUM_CONSEC} frames")
+        frames.append(image)
+        timestamps.append(timestamp)
 
-    ratioy = images[0].shape[0] / HEIGHT
-    ratiox = images[0].shape[1] / WIDTH
-
-    size = (int(WIDTH*ratiox), int(HEIGHT*ratioy))
-    fps = cap.get(cv2.CAP_PROP_FPS)
-
-    if video_path.suffix == '.avi':
-        fourcc = cv2.VideoWriter_fourcc(*'DIVX')
-    elif video_path.suffix == '.mp4':
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    else:
-        assert False, f"video type can only be .avi or .mp4: {video_path}"
-
-    print('About to begin prediction...')
-
-    count = 0
+    height_ratio = frames[0].shape[0] / HEIGHT
+    width_ratio = frames[0].shape[1] / WIDTH
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     pbar = tqdm(total=total)
+    count = 0
 
-    while True:
-        unit = []
-        # Adjust BGR format (cv2) to RGB format (PIL)
-        for i in range(NUM_CONSEC):
-            image = cv2.resize(images[i], dsize=(WIDTH, HEIGHT), interpolation=cv2.INTER_CUBIC)
-            if grayscale:
-                xi = np.average(image, axis=-1)
-            else:
-                xi = image
-            unit.append(xi)
+    with open(output_path, "w") as stream:
+        stream.write("Frame,Visibility,X,Y,Time\n")
+        while True:
+            predictions = model.predict(_tracknet_input(frames), batch_size=1, verbose=0)[0]
+            heatmaps = ((predictions > 0.5).astype("float32") * 255).astype("uint8")
+            for i in range(NUM_CONSEC):
+                center = _heatmap_center(heatmaps[i])
+                if center is None:
+                    stream.write(f"{count},0,0,0,{timestamps[i]}\n")
+                else:
+                    x, y = center
+                    stream.write(f"{count},1,{int(x * width_ratio)},{int(y * height_ratio)},{timestamps[i]}\n")
+                count += 1
 
-        unit = np.asarray(unit)
-        if grayscale:
-            unit = unit.reshape((1, NUM_CONSEC, HEIGHT, WIDTH))
-        else:
-            unit = unit.reshape((1, NUM_CONSEC, HEIGHT, WIDTH, 3))
-        unit = unit.astype('float32')
-        unit /= 255
+            frames = []
+            timestamps = []
+            reached_end = False
+            for _ in range(NUM_CONSEC):
+                success, image, timestamp = read_frame()
+                if not success:
+                    reached_end = True
+                    break
+                frames.append(image)
+                timestamps.append(timestamp)
+            if reached_end:
+                break
 
-        y_pred = model.predict(unit, batch_size=1)[0]
-        y_pred = y_pred > 0.5
-        y_pred = (y_pred * 255).astype('uint8')
-        for i in range(NUM_CONSEC):
-            if np.max(y_pred[i]) == 0:
-                stream.write(str(count)+',0,0,0,'+frame_time[i]+'\n')
-            else:
-                x, y = get_coordinates(y_pred[i])
-                cx_pred, cy_pred = int(x * ratiox), int(y * ratioy)
-                stream.write(str(count)+',1,'+str(cx_pred)+','+str(cy_pred)+','+frame_time[i]+'\n')
-            count += 1
+            pbar.n = count
+            pbar.last_print_n = count
+            pbar.refresh()
 
-        success, images, frame_time = [], [], []
-        for i in range(NUM_CONSEC):
-            try:
-                s, im, t = read_frame()
-                success.append(s)
-                images.append(im)
-                frame_time.append(t)
-            except:
-                pass
-
-        if len(success) < NUM_CONSEC or not success[-1]:
-            break
-
-        pbar.n = count
-        pbar.last_print_n = count
-        pbar.refresh()
-
-    stream.close()
-    end = time.time()
-    print('Prediction time:', end-start, 'secs')
-    print('Done......')
+    pbar.close()
+    cap.release()
+    print("Prediction time:", time.time() - start, "secs")
+    print("Done......")
 
 def run_shuttle_detection(match_dir):
 
-    assert Path(SHUTTLE_TRACKING_MODEL).is_file()
+    assert SHUTTLE_TRACKING_MODEL.is_file(), f"TrackNetV4 weights not found: {SHUTTLE_TRACKING_MODEL}"
 
     shuttle_output = match_dir / "ball_trajectory"
     shuttle_output.mkdir(parents=True, exist_ok=True)

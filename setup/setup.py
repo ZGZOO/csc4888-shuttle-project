@@ -65,12 +65,9 @@ for match in matches:
             fullPose=True
         )
 
-# Predict shuttle positions
-# This is set by default to tracknet's released model
-# Change this once you've trained one of our improved tracknet models
-tracknet_model = f"{model_path}/model906_30"
-
-from ai_badminton.pipeline_clean import tracknet_inference
+# Predict shuttle positions with TrackNetV4.
+# The reader in pipeline_clean.py looks for ball_trajectory/<rally>_ball_predict.csv.
+from ai_badminton.pipeline_clean import SHUTTLE_TRACKING_MODEL, tracknet_inference
 from pathlib import Path
 import shutil
 
@@ -78,8 +75,7 @@ for match in matches:
     for video in os.listdir(f'{data_dir}/%s/rally_video/' % match):
         rally, _ = os.path.splitext(video)
         tracknet_inference(
-            Path(f'{data_dir}/{match}/rally_video/{rally}.mp4'), 
-            Path(tracknet_model),
-            Path(f'{data_dir}/{match}/ball_trajectory/{rally}_ball_predicted.csv')
+            Path(f'{data_dir}/{match}/rally_video/{rally}.mp4'),
+            SHUTTLE_TRACKING_MODEL,
+            Path(f'{data_dir}/{match}/ball_trajectory/{rally}_ball_predict.csv')
         )
-        
