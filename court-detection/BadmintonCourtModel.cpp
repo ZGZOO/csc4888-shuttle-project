@@ -7,6 +7,9 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <cassert>
+#include <fstream>
+#include <stdexcept>
 
 using namespace cv;
 

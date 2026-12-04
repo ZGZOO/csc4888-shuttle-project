@@ -3,7 +3,7 @@
 #include <opencv2/opencv.hpp>
 #include "Line.h"
 
-void printVideoInfo(const cv::VideoCapture vc);
+void printVideoInfo(const cv::VideoCapture& vc);
 
 void displayImage(const std::string& windowName, const cv::Mat& image, int delay=0);
 

@@ -9,12 +9,14 @@ Retrieval Methods and Applications for Multimedia 2004*, 2003.
 
 # Installation instructions
 
+Requires a system OpenCV install (Homebrew `opencv` is fine). The build links that library instead of compiling OpenCV from source.
+
 ```
 mkdir build && cd build
 cmake ..
 make
 ```
-Note: A video streaming codec is required to be installed for the executable to read videos. We suggest `libgstreamer` or `ffmpeg`.
+Note: A video codec is required for the executable to read videos. Homebrew OpenCV built with FFmpeg is enough. The binary is `build/bin/detect`.
 
 # Usage
 
@@ -34,13 +36,15 @@ The output file contains one point per line. The XY coordinates are separated by
 semicolon ";".  The points are in the following order:
 
 ```
-1.  Intersection of the lower base line with the left side line
-2.  Intersection of the lower base line with the right side line
-3.  Intersection of the upper base line with the left side line
+1.  Intersection of the upper base line with the left side line
+2.  Intersection of the lower base line with the left side line
+3.  Intersection of the lower base line with the right side line
 4.  Intersection of the upper base line with the right side line
-5.  Intersection of the left netpole with the top of the net
-6.  Intersection of the right netpole with the top of the net
+5.  Top of the left net pole
+6.  Top of the right net pole
 ```
+
+In the court model, the upper base line is the far baseline (y = 0) and the lower base line is the near baseline (y = 13.41 m). `read_court()` in `python/ai-badminton` reads these six points in this order.
 
 ## Known issues
 
