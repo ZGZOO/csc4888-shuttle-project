@@ -180,9 +180,8 @@ class Court:
         ka = fig.canvas.mpl_connect('button_press_event', onclick)
 
 def read_court(filename):
-    file = open(filename, 'r')
-    coordinates = [[float(x) for x in line.split(';')] for line in file]
-    return coordinates
+    with open(filename) as file:
+        return [[float(x) for x in line.split(';')] for line in file if line.strip()]
 
 def court_points_to_corners(pts):
     return [pts[1], pts[2], pts[0], pts[3]]

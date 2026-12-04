@@ -38,14 +38,7 @@ References:
 
 from __future__ import annotations
 
-import matplotlib.pyplot as plt
 import tensorflow as tf
-
-# Only allocate GPU memory as needed, instead of TF's default of reserving
-# nearly all free VRAM at startup -- other processes (data prep, webapps)
-# share this GPU. Must run before anything touches the GPU.
-for _gpu in tf.config.list_physical_devices("GPU"):
-    tf.config.experimental.set_memory_growth(_gpu, True)
 
 import math
 import time
@@ -58,14 +51,13 @@ import cv2
 import random
 from scipy.stats import mode
 from scipy.ndimage import shift
-from skimage.transform import rescale, resize
 
 from court_side import resolve_bottom_players_for_set  # noqa: F401 (kept for reference)
 
 
 # ====== DIRECTORY STRUCTURE ==================================================
 
-BASE_DIR = Path.cwd().parent
+BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_PREP_DIR = BASE_DIR / "data_prep"
 SHUTTLESET_DIR = DATA_PREP_DIR / "shuttleset"
 WEIGHTS_DIR = DATA_PREP_DIR / "weights"
@@ -167,9 +159,9 @@ def read_court(court_path: Path) -> list[list[float]]:
     not committed to one specific downstream use.
 
     Args:
-        court_path: Path to a {match_id}.out file -- 4 lines, "x;y" per line,
-            in A (top-left), D (top-right), G (bottom-left), X (bottom-right)
-            order (the doubles/outer corners).
+        court_path: A four-point .out in A, D, G, X order, or a six-point
+            MonoTrack court-detection .out in A, G, X, D, left pole, right pole
+            order. Each line is "x;y".
 
     Returns:
         List of 4 [x, y] float pairs, one per line, in file order (A, D, G, X).
@@ -179,12 +171,18 @@ def read_court(court_path: Path) -> list[list[float]]:
         G -------- X
 
     Raises:
-        ValueError: If the file doesn't contain exactly 4 lines.
+        ValueError: If the file doesn't contain 4 or 6 valid coordinate pairs.
     """
     with open(court_path) as f:
-        pts = [[float(v) for v in line.strip().split(";")] for line in f if line.strip()]
-    if len(pts) != 4:
-        raise ValueError(f"{court_path} has {len(pts)} lines, expected 4 (A, D, G, X)")
+        try:
+            pts = [[float(v) for v in line.strip().split(";")] for line in f if line.strip()]
+        except ValueError as exc:
+            raise ValueError(f"{court_path}: expected x;y coordinates") from exc
+    if (len(pts) not in (4, 6)
+            or any(len(point) != 2 or not all(map(math.isfinite, point)) for point in pts)):
+        raise ValueError(f"{court_path}: expected 4 or 6 finite x;y coordinate pairs")
+    if len(pts) == 6:
+        return [pts[0], pts[3], pts[1], pts[2]]
     return pts
 
 
@@ -479,6 +477,8 @@ def visualize(x, y):
     Returns:
         None. Displays a matplotlib scatter plot.
     """
+    import matplotlib.pyplot as plt
+
     print(x.shape, y.shape)
     cdict = {0: 'red', 1: 'blue', 2: 'green'}
     plt.figure()
@@ -500,6 +500,8 @@ def resample(series, s):
     Returns:
         Resampled array, length scaled by s.
     """
+    from skimage.transform import resize
+
     flatten = False
     if len(series.shape) == 1:
         series.resize((series.shape[0], 1))
@@ -1111,6 +1113,10 @@ def evaluate_model(
 
 
 if __name__ == "__main__":
+    # Training can share the GPU with other processes without reserving all VRAM.
+    for gpu in tf.config.list_physical_devices("GPU"):
+        tf.config.experimental.set_memory_growth(gpu, True)
+
     stems = discover_rally_stems()
     print(f"[INFO] Found {len(stems)} rally clips")
 

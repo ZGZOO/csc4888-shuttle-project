@@ -46,7 +46,7 @@ class Court3D:
                 if i == 2 and j == 3:
                     C[i,j] = 1
                 else:
-                    C[i,j] = c[4 * i + j]
+                    C[i,j] = c[4 * i + j, 0]
 
         self.camProj = np.array(C)
 

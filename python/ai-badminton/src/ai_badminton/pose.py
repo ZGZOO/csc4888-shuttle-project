@@ -47,7 +47,7 @@ class Pose:
     def init_from_kp(self, keypoints):
         # Keypoints should be tuples of (id, point)
         self.kp = np.empty((17, 2))
-        self.kp[:] = np.NaN
+        self.kp[:] = np.nan
 
         for i, p in keypoints:
             self.kp[i] = p
@@ -112,17 +112,10 @@ def read_player_poses(input_prefix):
     bottom_player = pd.read_csv(input_prefix + '_player_bottom.csv')
     top_player = pd.read_csv(input_prefix + '_player_top.csv')
 
-    bottom_player.drop('frame', axis=1, inplace=True)
-    top_player.drop('frame', axis=1, inplace=True)
-    bottom_player.fillna(method='bfill', inplace=True)
-    bottom_player.fillna(method='ffill', inplace=True)
-    top_player.fillna(method='bfill', inplace=True)
-    top_player.fillna(method='ffill', inplace=True)
-    bottom_player.fillna(0, inplace=True)
-    top_player.fillna(0, inplace=True)
-
-    poses = [bottom_player, top_player]
-    return poses
+    return [
+        player.drop(columns="frame", errors="ignore").bfill().ffill().fillna(0)
+        for player in (bottom_player, top_player)
+    ]
 
 def get_player_poses_frame(read_poses, frame):
     get_kparray = lambda x: x.iloc[frame].to_list()
@@ -205,7 +198,7 @@ def process_pose_file(input_path, output_prefix, court, fullPose=False):
 
         player_writer.writerow(row_names)
         for fid in range(frame_id):
-            row = [fid] + [np.NaN] * 34
+            row = [fid] + [np.nan] * 34
             if pid + 1 in filtered_poses[fid]:
                 for i, z in enumerate(filtered_poses[fid][pid + 1].kp):
                     row[2*i+1] = z[0]
@@ -216,8 +209,7 @@ def process_pose_file(input_path, output_prefix, court, fullPose=False):
         # Lets interpolate all the missing values
         player = pd.read_csv(filename)
         player.interpolate(method='slinear', inplace=True)
-        player.fillna(method='bfill', inplace=True)
-        player.fillna(method='ffill', inplace=True)
+        player = player.bfill().ffill()
         player.to_csv(filename, index=False)
 
     bottom_player = pd.read_csv(output_prefix + '_player_bottom.csv')

@@ -12,8 +12,7 @@ class Trajectory(object):
             trajectory = trajectory.assign(X_pred=trajectory.X.interpolate(method='slinear'))
             trajectory = trajectory.assign(Y_pred=trajectory.Y.interpolate(method='slinear'))
 
-            trajectory.fillna(method='bfill', inplace=True)
-            trajectory.fillna(method='ffill', inplace=True)
+            trajectory = trajectory.bfill().ffill()
 
             Xb, Yb = trajectory.X_pred.tolist(), trajectory.Y_pred.tolist()
         else:

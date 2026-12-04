@@ -1,19 +1,7 @@
 from ai_badminton.pose import process_pose_file, read_player_poses
 from ai_badminton.court import Court, read_court, court_points_to_corners, court_points_to_corners_and_poles
-from ai_badminton.hit_detector import MLHitDetector
 from ai_badminton.trajectory import Trajectory
 from ai_badminton.rally_reconstructor import Court3D, RallyReconstructor
-
-from mmpose.apis import (inference_top_down_pose_model, init_pose_model,
-                         process_mmdet_results, vis_pose_result)
-
-try:
-    from mmdet.apis import inference_detector, init_detector
-    has_mmdet = True
-except (ImportError, ModuleNotFoundError):
-    has_mmdet = False
-
-assert has_mmdet, 'Please install mmdet to run the demo.'
 
 from tqdm import tqdm
 import cv2
@@ -25,6 +13,8 @@ import pandas as pd
 import numpy as np
 
 from pathlib import Path
+import argparse
+import os
 import subprocess
 import sys
 import time
@@ -38,27 +28,35 @@ from util import custom_loss
 from models.TrackNetV4 import MotionPromptLayer, FusionLayerTypeA, FusionLayerTypeB
 from constants import HEIGHT, WIDTH
 
+MODIFIED_HITNET_TRAINING = REPO_ROOT / "modified-hitnet" / "training"
+sys.path.insert(0, str(MODIFIED_HITNET_TRAINING))
+from predict_for_monotrack import (
+    MODEL_PATH as HIT_DETECTION_MODEL,
+    hit_output_path,
+    load_hitnet,
+    predict_monotrack_rally,
+)
+
 # TrackNetV4 predicts three frames at a time.
 NUM_CONSEC = 3
 
 ####################################################################################################
 
-MODEL_PATH = "/home/juiwang/ai-badminton/data/models"
-CODE_BASE_PATH = "/home/juiwang/ai-badminton/code/ai-badminton"
+POSE_MODEL_DIR = Path(os.environ.get("MONOTRACK_POSE_MODEL_DIR", REPO_ROOT / "data" / "models"))
+POSE_CONFIG_DIR = REPO_ROOT / "mmpose" / "configs"
 
-DET_CONFIG = f"{CODE_BASE_PATH}/mmpose/configs/faster_rcnn_r50_fpn_coco.py"
-POSE_CONFIG = f"{CODE_BASE_PATH}/mmpose/configs/2d_kpt_sview_rgb_img/topdown_heatmap/coco/hrnet_w48_coco_256x192.py"
-DET_CHECKPOINT = f"{MODEL_PATH}/faster_rcnn_r50_fpn_1x_coco_20200130-047c8118.pth"
-POSE_CHECKPOINT = f"{MODEL_PATH}/hrnet_w48_coco_256x192-b9e0b3ab_20200708.pth"
+DET_CONFIG = POSE_CONFIG_DIR / "faster_rcnn_r50_fpn_coco.py"
+POSE_CONFIG = POSE_CONFIG_DIR / "2d_kpt_sview_rgb_img/topdown_heatmap/coco/hrnet_w48_coco_256x192.py"
+DET_CHECKPOINT = POSE_MODEL_DIR / "faster_rcnn_r50_fpn_1x_coco_20200130-047c8118.pth"
+POSE_CHECKPOINT = POSE_MODEL_DIR / "hrnet_w48_coco_256x192-b9e0b3ab_20200708.pth"
 
 # Weights file added at the TrackNetV4 project root.
 SHUTTLE_TRACKING_MODEL = REPO_ROOT / "modified-tracknet-v4" / "model_9.keras"
-HIT_DETECTION_MODEL = f"{MODEL_PATH}/hitnet_conv_model_predict_direction-12-6-0.h5"
 
-COURT_DETECTION_BIN = f"{CODE_BASE_PATH}/tennis-court-detection/build/bin/detect"
+COURT_DETECTION_BIN = REPO_ROOT / "court-detection" / "build" / "bin" / "detect"
 
 # optional
-DEVICE="cuda:0"
+DEVICE = os.environ.get("MONOTRACK_POSE_DEVICE", "cuda:0")
 DET_CAT_ID=1
 BBOX_THR=0.3
 
@@ -67,17 +65,12 @@ u_det_model = None
 u_pose_model = None
 
 def assert_file_exists(file_path):
-    p = Path(file_path)
-    assert p.is_file()
-
-def run(cmd):
-    print(cmd)
-    try:
-        subprocess.check_call(cmd, shell=True)
-    except subprocess.CalledProcessError:
-        raise Exception("cmd process returned error code")
+    if not Path(file_path).is_file():
+        raise FileNotFoundError(f"File not found: {file_path}")
 
 def run_mmpose(video_path, output_file, det_model, pose_model):
+    from mmdet.apis import inference_detector
+    from mmpose.apis import inference_top_down_pose_model, process_mmdet_results
 
     dataset = pose_model.cfg.data['test']['type']
 
@@ -121,44 +114,64 @@ def run_mmpose(video_path, output_file, det_model, pose_model):
                 keypoints = " ".join(str(x) for x in result['keypoints'][kp])
                 out_file.write(keypoints + '\n')
 
-def run_pose_detection_on_match(match_dir):
-
+def run_pose_detection_on_match(match_dir, *, rallies=None, pose_python=None):
+    pose_output = match_dir / "poses"
+    pending = [
+        video for video in _rally_videos(match_dir)
+        if (rallies is None or video.stem in rallies)
+        and not (pose_output / f"{video.stem}.out").is_file()
+    ]
+    if not pending:
+        return
     assert_file_exists(DET_CONFIG)
     assert_file_exists(DET_CHECKPOINT)
     assert_file_exists(POSE_CONFIG)
     assert_file_exists(POSE_CHECKPOINT)
 
-    # build the detector and pose model from a config file and a checkpoint file
-    det_model = init_detector(DET_CONFIG, DET_CHECKPOINT, device=DEVICE.lower())
-    pose_model = init_pose_model(POSE_CONFIG, POSE_CHECKPOINT, device=DEVICE.lower())
+    if pose_python is None:
+        try:
+            from mmdet.apis import init_detector
+            from mmpose.apis import init_pose_model
+        except ImportError as exc:
+            raise RuntimeError(
+                "Install compatible MMPose and MMDetection, pass --pose-python, "
+                "or provide the two player pose CSVs before running all stages."
+            ) from exc
+        det_model = init_detector(str(DET_CONFIG), str(DET_CHECKPOINT), device=DEVICE.lower())
+        pose_model = init_pose_model(str(POSE_CONFIG), str(POSE_CHECKPOINT), device=DEVICE.lower())
 
-    pose_output = match_dir / "poses"
     pose_output.mkdir(parents=True, exist_ok=True)
+    for video_path in pending:
+        print(f"Estimating poses for {video_path}")
+        output_file = pose_output / f"{video_path.stem}.out"
+        temp_file = output_file.with_suffix(".out.tmp")
+        try:
+            if pose_python is None:
+                run_mmpose(video_path, str(temp_file), det_model, pose_model)
+            else:
+                subprocess.run([
+                    str(pose_python), str(REPO_ROOT / "mmpose" / "run_mmpose.py"),
+                    str(DET_CONFIG), str(DET_CHECKPOINT), str(POSE_CONFIG), str(POSE_CHECKPOINT),
+                    "--video-path", str(video_path), "--out-file", str(temp_file),
+                    "--device", DEVICE, "--det-cat-id", str(DET_CAT_ID), "--bbox-thr", str(BBOX_THR),
+                ], check=True)
+            temp_file.replace(output_file)
+        finally:
+            temp_file.unlink(missing_ok=True)
 
-    rally_dir = match_dir / "rally_video"
-    assert rally_dir.is_dir()
-
-    for video_path in rally_dir.iterdir():
-        print("\n", video_path)
-        output_file = pose_output / (video_path.stem + ".out")
-        if output_file.is_file():
-            continue
-
-        run_mmpose(video_path, str(output_file), det_model, pose_model)
-
-def run_pose_postprocessing(match_dir):
+def run_pose_postprocessing(match_dir, *, rallies=None):
 
     court_path = match_dir / "court"
     assert court_path.is_dir(), f"Court path {str(court_path)} does not exist."
     for p in court_path.iterdir():
-        if p.suffix == ".out":
+        if p.suffix == ".out" and (rallies is None or p.stem in rallies):
             print(f"Reading court file: {str(p)}")
             court_pts = read_court(str(p))
             corners = [court_pts[1], court_pts[2], court_pts[0], court_pts[3]]
             court = Court(corners)
 
             pose_path = match_dir / "poses" / (p.stem + ".out")
-            assert pose_path.is_file(), f"Pose path {str(pose_path)} does not exist["
+            assert_file_exists(pose_path)
 
             output_prefix = pose_path.with_suffix("")
 
@@ -168,6 +181,13 @@ def run_pose_postprocessing(match_dir):
                               court,
                               True)
 
+def _rally_videos(match_dir):
+    rally_dir = match_dir / "rally_video"
+    if not rally_dir.is_dir():
+        raise FileNotFoundError(f"Rally directory not found: {rally_dir}")
+    return sorted(path for path in rally_dir.iterdir() if path.is_file() and path.suffix.lower() == ".mp4")
+
+
 def run_court_detection_on_match(match_dir):
 
     assert_file_exists(COURT_DETECTION_BIN)
@@ -175,21 +195,15 @@ def run_court_detection_on_match(match_dir):
     court_output = match_dir / "court"
     court_output.mkdir(parents=True, exist_ok=True)
 
-    rally_dir = match_dir / "rally_video"
-    assert rally_dir.is_dir()
-
-    for video_path in rally_dir.iterdir():
-        print("\n", video_path)
+    for video_path in _rally_videos(match_dir):
         output_file = court_output / (video_path.stem + ".out")
-        output_file.parent.mkdir(parents=True, exist_ok=True)
         if output_file.is_file():
             continue
 
-        cmd = f"{COURT_DETECTION_BIN} {str(video_path)} {str(output_file)}"
         try:
-            run(cmd)
-        except Exception:
-            print(f"ERROR on computing court for {str(video_path)} in {str(match_dir)}")
+            subprocess.run([str(COURT_DETECTION_BIN), str(video_path), str(output_file)], check=True)
+        except subprocess.CalledProcessError as exc:
+            print(f"ERROR computing court for {video_path}: {exc}")
 
 _tracknet_model = None
 _tracknet_model_path = None
@@ -373,18 +387,12 @@ def tracknet_inference(video_path, weights_path, output_path):
 
 def run_shuttle_detection(match_dir):
 
-    assert SHUTTLE_TRACKING_MODEL.is_file(), f"TrackNetV4 weights not found: {SHUTTLE_TRACKING_MODEL}"
+    assert_file_exists(SHUTTLE_TRACKING_MODEL)
 
     shuttle_output = match_dir / "ball_trajectory"
     shuttle_output.mkdir(parents=True, exist_ok=True)
 
-    rally_dir = match_dir / "rally_video"
-    assert rally_dir.is_dir()
-
-    for video_path in rally_dir.iterdir():
-        if video_path.suffix != ".mp4":
-            continue
-
+    for video_path in _rally_videos(match_dir):
         output_path = shuttle_output / (video_path.stem + "_ball_predict.csv")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         tracknet_inference(video_path, SHUTTLE_TRACKING_MODEL, output_path)
@@ -392,7 +400,10 @@ def run_shuttle_detection(match_dir):
 def read_poses_court_trajectory(match_path, video_name, read_predicted_trajectory=True):
     poses = read_player_poses(str(match_path / "poses" / video_name))
 
-    court_pts = read_court(str(match_path / "court" / (video_name + ".out")))
+    court_path = match_path / "court" / f"{video_name}.out"
+    court_pts = read_court(court_path)
+    if len(court_pts) != 6:
+        raise ValueError(f"{court_path}: 3D reconstruction needs four corners and two net pole tips")
     court_corners, pole_tips = court_points_to_corners_and_poles(court_pts)
     court = Court(corners = court_corners)
     court3d = Court3D(court_corners, pole_tips)
@@ -401,7 +412,7 @@ def read_poses_court_trajectory(match_path, video_name, read_predicted_trajector
         trajectory_path = match_path / "ball_trajectory" / (str(video_name) + "_ball_predict.csv")
     else:
         trajectory_path = match_path / "ball_trajectory" / (str(video_name) + "_ball.csv")
-    assert trajectory_path.is_file()
+    assert_file_exists(trajectory_path)
     trajectory = Trajectory(str(trajectory_path), interp=True)
 
     return {
@@ -411,70 +422,19 @@ def read_poses_court_trajectory(match_path, video_name, read_predicted_trajector
         "trajectory2d": trajectory
     }
 
-def run_hit_detection_inference(video_path, trajectory, poses, court, hit_detection_model,
-                                output_path):
+def run_hit_detection(match_path, use_predicted_hits_trajectory=True, *, model_path=HIT_DETECTION_MODEL):
+    """Run modified HitNet on the match's shuttle, pose, and court files."""
+    match_path = Path(match_path)
+    videos = _rally_videos(match_path)
+    model = load_hitnet(model_path)
+    for video_path in videos:
+        print(f"Processing video for hit detection: {video_path.stem}")
+        predict_monotrack_rally(match_path, video_path.stem, model, use_predicted_hits_trajectory)
 
-    cap = cv2.VideoCapture(str(video_path))
-    assert cap.isOpened(), "Error opening video stream or file"
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    detector = MLHitDetector(
-        court,
-        poses,
-        trajectory,
-        hit_detection_model,
-        fps=fps
-    )
-    result, is_hit = detector.detect_hits()
-    print("result = \n", result, len(result))
-    print("is_hit = \n", is_hit, len(is_hit))
-
-    # Write hit to csv file
-    L = len(trajectory.X)
-    frames = list(range(L))
-    hits = [0] * L
-    for fid, pid in zip(result, is_hit):
-        hits[fid] = pid
-
-    data = {'frame' : frames, 'hit' : hits}
-    df = pd.DataFrame(data=data)
-    print(df)
-    df.to_csv(str(output_path), index=False)
-
-def run_hit_detection(match_path, use_predicted_hits_trajectory=True):
-
-    assert Path(HIT_DETECTION_MODEL).is_file()
-
-    hit_output = match_path / "shot"
-    hit_output.mkdir(parents=True, exist_ok=True)
-
-    rally_dir = match_path / "rally_video"
-    assert rally_dir.is_dir()
-
-    for video_path in rally_dir.iterdir():
-        if video_path.suffix != ".mp4":
-            continue
-
-        video_name = video_path.stem
-
-        print(f"Processing video for hit detection: {video_name}")
-
-        metadata = read_poses_court_trajectory(match_path, video_name, use_predicted_hits_trajectory)
-
-        if use_predicted_hits_trajectory:
-            output_path = hit_output / (video_path.stem + "_hit_predict.csv")
-        else:
-            output_path = hit_output / (video_path.stem + "_hit_predict_bootstraped.csv")
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        run_hit_detection_inference(video_path,
-                                    metadata["trajectory2d"],
-                                    metadata["poses"],
-                                    metadata["court"],
-                                    HIT_DETECTION_MODEL,
-                                    output_path)
-
-def run_3d_trajectory_reconstruction(match_path, use_predicted_hits_trajectory=True):
+def run_3d_trajectory_reconstruction(
+    match_path, use_predicted_hits_trajectory=True, *, use_bootstrapped_hits=False
+):
 
     def fix_gt_hits(hits_data, match_name, video_name):
         # 1 is bottom player, 2 is top player, alternate since this will be hand labeled hit frames
@@ -514,31 +474,32 @@ def run_3d_trajectory_reconstruction(match_path, use_predicted_hits_trajectory=T
 
 
 
-    rally_dir = match_path / "rally_video"
-    assert rally_dir.is_dir()
-
-    for video_path in rally_dir.iterdir():
-        if video_path.suffix != ".mp4":
-            continue
-
+    for video_path in _rally_videos(match_path):
         video_name = video_path.stem
 
         print(f"Processing video for 3d trajectory reconstruction: {video_name}")
 
-        metadata = read_poses_court_trajectory(match_path, video_name, use_predicted_hits_trajectory)
-
-        if use_predicted_hits_trajectory:
-            hits_path = match_path / "shot" / (video_name + "_hit_predict.csv")
+        if use_predicted_hits_trajectory or use_bootstrapped_hits:
+            hits_path = hit_output_path(match_path, video_name, use_predicted_hits_trajectory)
         else:
             hits_path = match_path / "shot" / (video_name + "_hit.csv")
-        assert hits_path.is_file(), f"Hits file does not exist: {hits_path}"
-        hits_data = pd.read_csv(str(hits_path))
-        if not use_predicted_hits_trajectory:
+        assert_file_exists(hits_path)
+        hits_data = pd.read_csv(hits_path)
+        if not use_predicted_hits_trajectory and not use_bootstrapped_hits:
             hits_data = fix_gt_hits(hits_data, match_path.stem, video_name)
+
+        # A first hit after frame zero gives reconstruction an interval from
+        # frame zero. No hits (or only a frame-zero hit) give no interval.
+        if not (hits_data["hit"].iloc[1:] > 0).any():
+            print(f"Skipping 3D reconstruction for {video_name}: no hit interval in {hits_path}")
+            continue
+
+        metadata = read_poses_court_trajectory(match_path, video_name, use_predicted_hits_trajectory)
 
         cap = cv2.VideoCapture(str(video_path))
         assert cap.isOpened(), f"Cannot open video: {video_path}"
         fps = cap.get(cv2.CAP_PROP_FPS)
+        cap.release()
 
         reconstructor = RallyReconstructor(
             metadata["court3d"],
@@ -558,71 +519,101 @@ def run_3d_trajectory_reconstruction(match_path, use_predicted_hits_trajectory=T
         N_frames = min(len(metadata["trajectory2d"].X), results.shape[0])
         data = {
             'frame' : list(range(N_frames)),
-            'ball_x' : results[:,0].tolist(),
-            'ball_y' : results[:,1].tolist(),
-            'ball_z' : results[:,2].tolist()
+            'ball_x' : results[:N_frames, 0].tolist(),
+            'ball_y' : results[:N_frames, 1].tolist(),
+            'ball_z' : results[:N_frames, 2].tolist()
         }
         pd.DataFrame(data=data).to_csv(str(output_path), index=False)
+        print(f"Wrote {output_path}")
+
+
+def _link_single_rally(match_dir, video):
+    """Set up a one-video match without copying or overwriting footage."""
+    assert_file_exists(video)
+    if video.suffix.lower() != ".mp4":
+        raise ValueError(f"Expected an MP4 rally video: {video}")
+    rally_dir = match_dir / "rally_video"
+    rally_dir.mkdir(parents=True, exist_ok=True)
+    target = rally_dir / video.name
+    if any(path != target for path in _rally_videos(match_dir)):
+        raise ValueError(f"{rally_dir} already contains a different rally; choose a separate output directory")
+    if target.exists() or target.is_symlink():
+        if not target.is_file() or not target.samefile(video):
+            raise FileExistsError(f"{target} already exists and is not the selected video")
+    else:
+        target.symlink_to(video.resolve())
+
+
+def run_all_stages(match_dir, *, hitnet_model=HIT_DETECTION_MODEL, pose_python=None):
+    """Reconstruct a match from video, reusing existing court and pose files."""
+    videos = _rally_videos(match_dir)
+    if not videos:
+        raise ValueError(f"No MP4 rallies in {match_dir / 'rally_video'}")
+    assert_file_exists(SHUTTLE_TRACKING_MODEL)
+    assert_file_exists(hitnet_model)
+
+    run_court_detection_on_match(match_dir)
+    for video in videos:
+        assert_file_exists(match_dir / "court" / f"{video.stem}.out")
+
+    missing_poses = {
+        video.stem for video in videos
+        if not all(
+            (match_dir / "poses" / f"{video.stem}_player_{side}.csv").is_file()
+            for side in ("bottom", "top")
+        )
+    }
+    if missing_poses:
+        run_pose_detection_on_match(match_dir, rallies=missing_poses, pose_python=pose_python)
+        run_pose_postprocessing(match_dir, rallies=missing_poses)
+
+    run_shuttle_detection(match_dir)
+    run_hit_detection(match_dir, model_path=hitnet_model)
+    run_3d_trajectory_reconstruction(match_dir)
+
+
+def main(argv=None):
+    upstream_stages = {
+        "court": run_court_detection_on_match,
+        "pose": run_pose_detection_on_match,
+        "pose-postprocess": run_pose_postprocessing,
+        "shuttle": run_shuttle_detection,
+    }
+    parser = argparse.ArgumentParser(description="Run MonoTrack for a match or a single rally video.")
+    parser.add_argument("match_dir", type=Path)
+    parser.add_argument("--video", type=Path, help="Link one MP4 into the match directory")
+    parser.add_argument("--stage", choices=(*upstream_stages, "hit", "reconstruct", "hit-and-reconstruct", "all"),
+                        help="Default: all with --video, otherwise hit-and-reconstruct")
+    parser.add_argument("--pose-python", type=Path, help="Path to Python in a separate MMPose environment")
+    parser.add_argument("--hitnet-model", type=Path, default=HIT_DETECTION_MODEL)
+    parser.add_argument("--ground-truth", action="store_true",
+                        help="Use labeled shuttle positions. With --stage reconstruct alone, also use labeled hits.")
+    args = parser.parse_args(argv)
+    args.stage = args.stage or ("all" if args.video else "hit-and-reconstruct")
+    if args.stage == "all" and args.ground_truth:
+        parser.error("--stage all generates predictions; use separate stages for labeled data")
+    if args.video:
+        _link_single_rally(args.match_dir, args.video)
+    if args.stage == "all":
+        run_all_stages(args.match_dir, hitnet_model=args.hitnet_model, pose_python=args.pose_python)
+        return
+    if args.stage == "pose":
+        run_pose_detection_on_match(args.match_dir, pose_python=args.pose_python)
+        return
+    if args.stage in upstream_stages:
+        upstream_stages[args.stage](args.match_dir)
+        return
+
+    use_predicted = not args.ground_truth
+    if args.stage in ("hit", "hit-and-reconstruct"):
+        run_hit_detection(args.match_dir, use_predicted, model_path=args.hitnet_model)
+    if args.stage in ("reconstruct", "hit-and-reconstruct"):
+        run_3d_trajectory_reconstruction(
+            args.match_dir, use_predicted,
+            use_bootstrapped_hits=args.ground_truth and args.stage == "hit-and-reconstruct",
+        )
+
 
 if __name__ == "__main__":
-
-    base_dir = Path("/sensei-fs/users/juiwang/ai-badminton/data/tracknetv2_042022/profession_dataset")
-
-    # training data
-    #for match_idx in range(1, 23):
-    #    print(f"\n\nComputing ML data for match_{match_idx}")
-#
-    #    match_dir = base_dir / f"match{match_idx}"
-#
-    #    #print("=== Running pose detection ===")
-    #    #run_pose_detection_on_match(match_dir)
-#
-    #    #print("=== Running court detection ===")
-    #    #run_court_detection_on_match(match_dir)
-#
-    #    #print("=== Running pose postprocessing ===")
-    #    #run_pose_postprocessing(match_dir)
-#
-    #    #print("=== Running shuttle detection ===")
-    #    #run_shuttle_detection(match_dir)
-#
-    #    print("=== Running shot detection ===")
-    #    run_hit_detection(match_dir, False)
-#
-    #    print("=== Running 3D reconstruction ===")
-    #    run_3d_trajectory_reconstruction(match_dir, False)
-
-    ### validation data
-    for match_idx in range(1, 4):
-        print(f"\n\nComputing ML data for test_match_{match_idx}")
-
-        # FIXME debug START
-        if match_idx != 3:
-            continue
-        # FIXME debug END
-
-        match_dir = base_dir / f"test_match{match_idx}"
-
-        #print("=== Running pose detection ===")
-        #run_pose_detection_on_match(match_dir)
-
-        #print("=== Running court detection ===")
-        #run_court_detection_on_match(match_dir)
-
-        #print("=== Running pose postprocessing ===")
-        #run_pose_postprocessing(match_dir)
-
-        #print("=== Running shuttle detection ===")
-        #run_shuttle_detection(match_dir)
-
-        #print("=== Running shot detection ===")
-        #run_hit_detection(match_dir, False)
-
-        print("=== Running 3D reconstruction ===")
-        run_3d_trajectory_reconstruction(match_dir, False)
-
-    # debugging
-    #run_shuttle_detection(Path("/home/juiwang/ai-badminton/data/tracknetv2_042022/profession_dataset/match1_cp"))
-    #run_hit_detection(Path("/home/juiwang/ai-badminton/data/tracknetv2_042022/profession_dataset/match1_cp"))
-    #run_3d_trajectory_reconstruction(Path("/home/juiwang/ai-badminton/data/tracknetv2_042022/profession_dataset/match1"))
+    main()
 
