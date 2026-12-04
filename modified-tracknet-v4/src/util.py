@@ -9,7 +9,7 @@ import tensorflow.keras.backend as K
 
 from constants import BADMINTON_DATASET_ROOT, TENNIS_DATASET_ROOT, NEW_TENNIS_DATASET_ROOT, WIDTH, HEIGHT
 from models.TrackNetV2 import TrackNetV2
-from models.TrackNetV4New import TrackNetV4
+from models.TrackNetV4 import TrackNetV4
 
 ####################################
 # Dataset related helper functions #

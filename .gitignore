@@ -14,6 +14,10 @@ __pycache__/
 *.so
 
 # Distribution / packaging
+modified-tracknet-v4/data/badminton/*
+modified-tracknet-v4/sout
+modified-tracknet-v4/models
+modified-tracknet-v4/results
 bin/
 build/
 develop-eggs/
