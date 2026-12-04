@@ -43,7 +43,34 @@ HitNet, and 3D reconstruction. The output is
 interval. Keep `modified-tracknet-v4/model_9.keras` in place for shuttle
 tracking. To run all stages on an existing match directory, use `--stage all`.
 
-### Pose environment
+### Pose estimation on Mac
+
+Use the `onnx` pose backend to run OpenMMLab's RTMDet person detector and
+RTMPose (17 COCO keypoints) on the Mac CPU. It writes the same pose files as
+the legacy backend. It does not need PyTorch, CUDA, or MMCV.
+
+With the pipeline's TensorFlow/OpenCV environment active, install the two
+extra packages into a local directory. This avoids replacing the existing
+OpenCV package with `rtmlib`'s duplicate OpenCV dependency.
+
+```sh
+python -m pip install --target build/mac-pose/packages --no-deps \
+  onnxruntime==1.32.0 rtmlib==0.0.16
+```
+
+Download the official [RTMDet-nano person model](https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmdet_nano_8xb32-100e_coco-obj365-person-05d8511e.zip)
+and [RTMPose-s body model](https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-s_simcc-body7_pt-body7_420e-256x192-acd4a1ef_20230504.zip).
+Extract each archive's `end2end.onnx` into `build/mac-pose/` as
+`rtmdet-nano-person.onnx` and `rtmpose-s-coco.onnx`, respectively. Then run:
+
+```sh
+MONOTRACK_POSE_MODEL_DIR="$PWD/build/mac-pose" \
+PYTHONPATH="$PWD/python/ai-badminton/src:$PWD/build/mac-pose/packages" \
+python -m ai_badminton.pipeline_clean ./single_rally \
+  --video "/path/to/rally.mp4" --pose-backend onnx
+```
+
+### Legacy pose environment on Linux
 
 The legacy MMPose stack uses CUDA by default. On an NVIDIA Linux machine,
 create the separate pose environment from the repo's environment file:

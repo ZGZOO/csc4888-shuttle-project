@@ -114,7 +114,7 @@ def run_mmpose(video_path, output_file, det_model, pose_model):
                 keypoints = " ".join(str(x) for x in result['keypoints'][kp])
                 out_file.write(keypoints + '\n')
 
-def run_pose_detection_on_match(match_dir, *, rallies=None, pose_python=None):
+def run_pose_detection_on_match(match_dir, *, rallies=None, pose_python=None, pose_backend="legacy"):
     pose_output = match_dir / "poses"
     pending = [
         video for video in _rally_videos(match_dir)
@@ -123,12 +123,14 @@ def run_pose_detection_on_match(match_dir, *, rallies=None, pose_python=None):
     ]
     if not pending:
         return
-    assert_file_exists(DET_CONFIG)
-    assert_file_exists(DET_CHECKPOINT)
-    assert_file_exists(POSE_CONFIG)
-    assert_file_exists(POSE_CHECKPOINT)
+    if pose_backend == "onnx":
+        from ai_badminton.onnx_pose import load_pose_models, run_onnx_pose
 
-    if pose_python is None:
+        det_model, pose_model = load_pose_models(POSE_MODEL_DIR)
+    else:
+        for path in (DET_CONFIG, DET_CHECKPOINT, POSE_CONFIG, POSE_CHECKPOINT):
+            assert_file_exists(path)
+    if pose_backend == "legacy" and pose_python is None:
         try:
             from mmdet.apis import init_detector
             from mmpose.apis import init_pose_model
@@ -146,7 +148,9 @@ def run_pose_detection_on_match(match_dir, *, rallies=None, pose_python=None):
         output_file = pose_output / f"{video_path.stem}.out"
         temp_file = output_file.with_suffix(".out.tmp")
         try:
-            if pose_python is None:
+            if pose_backend == "onnx":
+                run_onnx_pose(video_path, temp_file, det_model, pose_model)
+            elif pose_python is None:
                 run_mmpose(video_path, str(temp_file), det_model, pose_model)
             else:
                 subprocess.run([
@@ -544,7 +548,7 @@ def _link_single_rally(match_dir, video):
         target.symlink_to(video.resolve())
 
 
-def run_all_stages(match_dir, *, hitnet_model=HIT_DETECTION_MODEL, pose_python=None):
+def run_all_stages(match_dir, *, hitnet_model=HIT_DETECTION_MODEL, pose_python=None, pose_backend="legacy"):
     """Reconstruct a match from video, reusing existing court and pose files."""
     videos = _rally_videos(match_dir)
     if not videos:
@@ -564,7 +568,9 @@ def run_all_stages(match_dir, *, hitnet_model=HIT_DETECTION_MODEL, pose_python=N
         )
     }
     if missing_poses:
-        run_pose_detection_on_match(match_dir, rallies=missing_poses, pose_python=pose_python)
+        run_pose_detection_on_match(
+            match_dir, rallies=missing_poses, pose_python=pose_python, pose_backend=pose_backend
+        )
         run_pose_postprocessing(match_dir, rallies=missing_poses)
 
     run_shuttle_detection(match_dir)
@@ -585,6 +591,8 @@ def main(argv=None):
     parser.add_argument("--stage", choices=(*upstream_stages, "hit", "reconstruct", "hit-and-reconstruct", "all"),
                         help="Default: all with --video, otherwise hit-and-reconstruct")
     parser.add_argument("--pose-python", type=Path, help="Path to Python in a separate MMPose environment")
+    parser.add_argument("--pose-backend", choices=("legacy", "onnx"), default="legacy",
+                        help="Use onnx for CPU pose inference on Mac")
     parser.add_argument("--hitnet-model", type=Path, default=HIT_DETECTION_MODEL)
     parser.add_argument("--ground-truth", action="store_true",
                         help="Use labeled shuttle positions. With --stage reconstruct alone, also use labeled hits.")
@@ -592,13 +600,18 @@ def main(argv=None):
     args.stage = args.stage or ("all" if args.video else "hit-and-reconstruct")
     if args.stage == "all" and args.ground_truth:
         parser.error("--stage all generates predictions; use separate stages for labeled data")
+    if args.pose_backend == "onnx" and args.pose_python:
+        parser.error("--pose-python only applies to the legacy pose backend")
     if args.video:
         _link_single_rally(args.match_dir, args.video)
     if args.stage == "all":
-        run_all_stages(args.match_dir, hitnet_model=args.hitnet_model, pose_python=args.pose_python)
+        run_all_stages(
+            args.match_dir, hitnet_model=args.hitnet_model,
+            pose_python=args.pose_python, pose_backend=args.pose_backend,
+        )
         return
     if args.stage == "pose":
-        run_pose_detection_on_match(args.match_dir, pose_python=args.pose_python)
+        run_pose_detection_on_match(args.match_dir, pose_python=args.pose_python, pose_backend=args.pose_backend)
         return
     if args.stage in upstream_stages:
         upstream_stages[args.stage](args.match_dir)
